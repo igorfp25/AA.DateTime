@@ -1,0 +1,7 @@
+# Proposes updates for the actions used in .github/workflows, including the ones pinned to a commit SHA
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"

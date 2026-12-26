@@ -25,9 +25,13 @@ configure(allprojects){
 		testNgVersion = '6.14.3'
 		loggerVersion = '2.20.0'
 		jnaVersion = '5.3.1'
-		version '1.0'
 	}
 	group "$groupName"
+
+	// The release workflow passes the tag as -PreleaseVersion (v1.1.0 -> 1.1.0). Other builds use the default.
+	// Keep this outside ext { }: an assignment in there would not set the project version.
+	def releaseVersion = findProperty('releaseVersion')
+	version = releaseVersion ?: '1.0.0'
 
 	sourceCompatibility = JavaVersion.VERSION_11
 
@@ -45,14 +49,22 @@ configure(allprojects){
 		artifactName = project.name
 		group = "$groupName"
 		author = "IgorFP"
-		generatePackageWithDateTime = true
+		// Releases carry exactly the tag's version. Other builds get a timestamp to tell them apart.
+		generatePackageWithDateTime = !releaseVersion
 	}
 
 	classes.dependsOn commandCodeGen
 
+	// Only shadowJar bundles the runtime SDK that the package needs in a bot. The plain jar would have
+	// the same file name and overwrite it, so it is disabled and every build produces the shadow jar.
+	jar {
+		enabled = false
+	}
+	assemble.dependsOn shadowJar
+
 	shadowJar {
 		archiveBaseName = project.name
-		classifier = null
+		archiveClassifier = ''
 		mergeServiceFiles('META-INF/spring.*')
 		mergeServiceFiles('META-INF/services/java.sql.Driver')
 		zip64 = true
@@ -64,7 +76,10 @@ configure(allprojects){
 
 	test {
 		useTestNG() // Ensures Gradle uses TestNG for your tests
-		
+
+		// Run away from UTC: on a UTC machine such as the CI runner, local time would pass as UTC
+		systemProperty 'user.timezone', 'America/Sao_Paulo'
+
 		reports {
 			junitXml.required = true
 			// Forces Gradle to include individual test case metadata in the XML report
