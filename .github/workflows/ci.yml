@@ -1,9 +1,12 @@
 name: AA DateTime Package CI/CD
 
+# Actions from outside GitHub are pinned to a full commit SHA, so their code cannot change
+# without a change here. Dependabot (.github/dependabot.yml) proposes the updates.
+
 # 1. Triggers: Define when the pipeline should run
 on:
   # Enables a manual "Run workflow" button in the GitHub Actions UI
-  workflow_dispatch:   
+  workflow_dispatch:
   push:
     branches: [ "main" ]
     tags: [ "v*.*.*" ] # Triggers automatically when you push a version tag like v1.0.0
@@ -14,67 +17,111 @@ jobs:
   build-and-test:
     # 2. Environment: Use a clean Ubuntu virtual machine
     runs-on: ubuntu-latest
-    permissions: 
+    permissions:
       contents: read
-      checks: write
-      actions: read
-      
+
     steps:
       # 3. Checkout Code: Pull your repository source code into the runner
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # 4. Setup Java: Install the JDK version your AA package requires (usually Java 11)
       - name: Set up JDK
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           java-version: '11'
           distribution: 'temurin'
 
       # 5. Setup Gradle: Caches dependencies to speed up future pipeline runs
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v3
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-provider: basic # The open-source cache; the default one is proprietary
 
       # 6. Grant Permissions: Ensure the Gradle wrapper script is executable on Linux
       - name: Grant execute permission for Gradle wrapper
         run: chmod +x gradlew
 
-      # 7. Build & Test: Run your exact manual command
+      # 7. Build & Test: Run your exact manual command. A version tag also sets the package version (v1.1.0 -> 1.1.0)
       - name: Run Clean Build and ShadowJar
-        run: ./gradlew clean build shadowJar
+        id: build
+        run: |
+          args=()
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            args+=("-PreleaseVersion=${GITHUB_REF_NAME#v}")
+          fi
+          ./gradlew clean build shadowJar "${args[@]}"
 
-      # 8. Publish visual test results
+      # 8. Check the JAR: Without the bundled runtime SDK the package installs, but its actions fail in a bot
+      - name: Check Package Jar
+        run: |
+          shopt -s nullglob
+          jars=(build/libs/*.jar)
+          if [[ ${#jars[@]} -ne 1 ]]; then
+            echo "::error::Expected exactly one jar in build/libs, found ${#jars[@]}: ${jars[*]}"
+            exit 1
+          fi
+          entries=$(jar tf "${jars[0]}")
+          for entry in package.json com/automationanywhere/commandsdk/i18n/MessagesFactory.class; do
+            if ! grep -Fxq "$entry" <<< "$entries"; then
+              echo "::error::${jars[0]} does not contain $entry"
+              exit 1
+            fi
+          done
+
+      # 9. Publish visual test results to the job summary
       - name: Publish Test Results
-        uses: dorny/test-reporter@v3
-        if: always() # Ensures this runs even if some tests fail, so you can see the errors
+        uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3.2.0
+        # Also runs when tests fail, so you can see the errors. Skipped when the build stopped before the tests.
+        if: ${{ !cancelled() && (steps.build.outcome == 'success' || hashFiles('build/test-results/test/*.xml') != '') }}
         with:
           name: JUnit Test Results
           path: 'build/test-results/test/*.xml'
           reporter: java-junit
 
-      
-      # 9. Save Artifacts: Store the generated JAR file so you can download and test it
+
+      # 10. Save Artifacts: Store the generated JAR file so you can download and test it
       - name: Upload Package Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: AA.DateTime-package-jar
           path: build/libs/*.jar
 
-  # 10. Automatically create a GitHub Release when a tag is pushed
+  # 11. Automatically create a GitHub Release when a tag is pushed
   release:
     needs: build-and-test
-    if: startsWith(github.ref, 'refs/tags/v') # Only runs when you push a version tag
+    # Only runs when you push a version tag, not when you start the workflow manually on one
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write # Required permission for GitHub Actions to create a release
     steps:
+      # GitHub would recreate a deleted tag on the newest commit of main, which is not the code in the JAR
+      - name: Check That the Tag Still Points to This Build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! tagged=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" --jq .sha); then
+            echo "::error::Could not find tag $GITHUB_REF_NAME. It may have been deleted, so nothing is released."
+            exit 1
+          fi
+          if [[ "$tagged" != "$GITHUB_SHA" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME now points to $tagged, but this run built $GITHUB_SHA."
+            exit 1
+          fi
+
       - name: Download Build Artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: AA.DateTime-package-jar
           path: build/libs/
 
       - name: Create Release and Upload Jar
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           files: build/libs/*.jar
+          overwrite_files: false # A re-run never replaces a JAR that is already published
+          # Tags with a suffix, such as v1.1.0-rc.1, are pre-releases and never become "Latest".
+          # For the others, "legacy" keeps an older version line from taking over "Latest".
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ contains(github.ref_name, '-') && 'false' || 'legacy' }}
